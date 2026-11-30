@@ -1,16 +1,13 @@
 package main
 
 import (
-	"bufio"
 	"fmt"
+	"io"
 	"net"
 	"os"
-	"strings"
-)
 
-// Ensures gofmt doesn't remove the "net" and "os" imports in stage 1 (feel free to remove this!)
-var _ = net.Listen
-var _ = os.Exit
+	"github.com/codecrafters-io/redis-starter-go/internal"
+)
 
 func main() {
 	// You can use print statements as follows for debugging, they'll be visible when running tests.
@@ -43,23 +40,29 @@ func handleConn(conn net.Conn) {
 
 	fmt.Printf("New connection from: %s\n", conn.RemoteAddr())
 
-	scanner := bufio.NewScanner(conn)
+	buf := make([]byte, 4096)
 
-	for scanner.Scan() {
-		args := strings.Fields(scanner.Text())
-		if len(args) == 0 {
+	for {
+		n, err := conn.Read(buf)
+		if err != nil {
+			if err != io.EOF {
+				fmt.Println(err)
+			}
+			return
+		}
+
+		_, req := internal.ReadNextRESP(buf[:n])
+
+		if req.Type == 0 {
 			continue
 		}
 
-		cmd := strings.ToUpper(args[0])
+		response := internal.HandleCommand(req)
+		encoded := internal.EncodeRESP(response)
 
-		switch cmd {
-		case "PING":
-			conn.Write([]byte("+PONG\r\n"))
+		_, err = conn.Write(encoded)
+		if err != nil {
+			return
 		}
-	}
-
-	if err := scanner.Err(); err != nil {
-		fmt.Println("Connection error:", err)
 	}
 }
