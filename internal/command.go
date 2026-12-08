@@ -1,7 +1,9 @@
 package internal
 
 import (
+	"strconv"
 	"strings"
+	"time"
 )
 
 type CommandHandler func(args [][]byte) RESP
@@ -48,6 +50,16 @@ func NewDispatcherWithStore(store *Store) *Dispatcher {
 
 	d.Register("TYPE", func(args [][]byte) RESP {
 		return handleType(store, args)
+	})
+
+	d.Register("EXPIRE", func(args [][]byte) RESP {
+		return handleExpire(store, args)
+	})
+	d.Register("TTL", func(args [][]byte) RESP {
+		return handleTTL(store, args)
+	})
+	d.Register("PERSIST", func(args [][]byte) RESP {
+		return handlePersist(store, args)
 	})
 
 	return d
@@ -134,16 +146,82 @@ func handleEcho(args [][]byte) RESP {
 }
 
 func handleSet(store *Store, args [][]byte) RESP {
-	if len(args) != 3 {
-		return ErrorString(
-			"ERR wrong number of arguments for 'set' command",
-		)
+	if len(args) < 3 {
+		return ErrorString("ERR wrong number of arguments for 'set' command")
 	}
 
-	key := string(args[1])
-	value := args[2]
+	var expiresAt time.Time
+	var condition SetCondition = SetAlways
+	keepTTL := false
+	seenExpiry, seenCondition := false, false
 
-	store.Set(key, value)
+	for i := 3; i < len(args); i++ {
+		option := strings.ToUpper(string(args[i]))
+
+		switch option {
+		case "EX", "PX":
+			if seenExpiry || i+1 >= len(args) {
+				return ErrorString("ERR syntax error")
+			}
+
+			n, err := strconv.ParseInt(string(args[i+1]), 10, 64)
+			if err != nil || n <= 0 {
+				return ErrorString("ERR invalid expire time in 'set' command")
+			}
+
+			var duration time.Duration
+			if option == "EX" {
+				if n > int64((time.Duration(1<<63-1))/time.Second) {
+					return ErrorString("ERR invalid expire time in 'set' command")
+				}
+				duration = time.Duration(n) * time.Second
+			} else {
+				if n > int64((time.Duration(1<<63-1))/time.Millisecond) {
+					return ErrorString("ERR invalid expire time in 'set' command")
+				}
+				duration = time.Duration(n) * time.Millisecond
+			}
+
+			expiresAt = time.Now().Add(duration)
+			seenExpiry = true
+			i++
+
+		case "NX", "XX":
+			if seenCondition {
+				return ErrorString("ERR syntax error")
+			}
+
+			if option == "NX" {
+				condition = SetIfNotExists
+			} else {
+				condition = SetIfExists
+			}
+			seenCondition = true
+
+		case "KEEPTTL":
+			if seenExpiry || keepTTL {
+				return ErrorString("ERR syntax error")
+			}
+			keepTTL = true
+
+		default:
+			return ErrorString("ERR syntax error")
+		}
+	}
+
+	if seenExpiry && keepTTL {
+		return ErrorString("ERR syntax error")
+	}
+
+	if !store.SetWithOption(
+		string(args[1]),
+		args[2],
+		expiresAt,
+		condition,
+		keepTTL,
+	) {
+		return NullBulkString()
+	}
 
 	return SimpleString("OK")
 }
@@ -213,4 +291,46 @@ func handleType(store *Store, args [][]byte) RESP {
 	dataType := store.Type(key)
 
 	return SimpleString(dataType)
+}
+
+func handleExpire(store *Store, args [][]byte) RESP {
+	if len(args) != 3 {
+		return ErrorString("ERR wrong number of arguments for 'expire' command")
+	}
+
+	seconds, err := strconv.ParseInt(string(args[2]), 10, 64)
+	if err != nil {
+		return ErrorString("ERR value is not an integer or out of range")
+	}
+
+	if seconds > int64((time.Duration(1<<63-1))/time.Second) ||
+		seconds < int64((time.Duration(-1<<63))/time.Second) {
+		return ErrorString("ERR value is not an integer or out of range")
+	}
+
+	if store.Expire(string(args[1]), time.Duration(seconds)*time.Second) {
+		return IntegerValue(1)
+	}
+
+	return IntegerValue(0)
+}
+
+func handleTTL(store *Store, args [][]byte) RESP {
+	if len(args) != 2 {
+		return ErrorString("ERR wrong number of arguments for 'ttl' command")
+	}
+
+	return IntegerValue(store.TTL(string(args[1])))
+}
+
+func handlePersist(store *Store, args [][]byte) RESP {
+	if len(args) != 2 {
+		return ErrorString("ERR wrong number of arguments for 'persist' command")
+	}
+
+	if store.Persist(string(args[1])) {
+		return IntegerValue(1)
+	}
+
+	return IntegerValue(0)
 }
