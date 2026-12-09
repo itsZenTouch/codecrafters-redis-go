@@ -27,13 +27,16 @@ const (
 
 type Store struct {
 	mu     sync.Mutex
+	cond   *sync.Cond
 	values map[string]Entry
 }
 
 func NewStore() *Store {
-	return &Store{
+	s := &Store{
 		values: make(map[string]Entry),
 	}
+	s.cond = sync.NewCond(&s.mu)
+	return s
 }
 
 func (s *Store) ensureMap() {
@@ -161,6 +164,7 @@ func (s *Store) Push(key string, values [][]byte, left bool) (int64, bool) {
 	}
 
 	s.values[key] = entry
+	s.cond.Broadcast()
 	return int64(len(entry.List)), false
 }
 
@@ -206,6 +210,71 @@ func (s *Store) Pop(key string, count int, left bool) ([][]byte, bool, bool) {
 		s.values[key] = entry
 	}
 	return popped, true, false
+}
+
+// BLPop removes and returns the first element from the first non-empty list.
+// It blocks until an element is available or timeout expires.
+// A timeout of zero means wait indefinitely.
+//
+// Returns (key, value, found, wrongType).
+func (s *Store) BLPop(keys []string, timeout time.Duration) (string, []byte, bool, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	deadline := time.Time{}
+	if timeout > 0 {
+		deadline = time.Now().Add(timeout)
+	}
+
+	for {
+		now := time.Now()
+		for _, key := range keys {
+			if !s.purgeExpiredLocked(key, now) {
+				continue
+			}
+
+			entry := s.values[key]
+
+			if entry.Kind != ListKind {
+				return "", nil, false, true
+			}
+
+			if len(entry.List) == 0 {
+				continue
+			}
+
+			value := copyBytes(entry.List[0])
+			entry.List = entry.List[1:]
+
+			if len(entry.List) == 0 {
+				delete(s.values, key)
+			} else {
+				s.values[key] = entry
+			}
+
+			return key, value, true, false
+		}
+
+		if timeout > 0 && !time.Now().Before(deadline) {
+			return "", nil, false, false
+		}
+
+		if timeout == 0 {
+			s.cond.Wait()
+			continue
+		}
+
+		remaining := time.Until(deadline)
+
+		timer := time.AfterFunc(remaining, func() {
+			s.mu.Lock()
+			s.cond.Broadcast()
+			s.mu.Unlock()
+		})
+
+		s.cond.Wait()
+		timer.Stop()
+	}
 }
 
 // Range returns an inclusive LRANGE slice. Negative indexes are relative to the end.

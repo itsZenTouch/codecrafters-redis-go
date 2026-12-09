@@ -1,6 +1,7 @@
 package internal
 
 import (
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -65,6 +66,9 @@ func NewDispatcherWithStore(store *Store) *Dispatcher {
 	d.Register("RPUSH", func(args [][]byte) RESP { return handlePush(store, args, false) })
 	d.Register("LPOP", func(args [][]byte) RESP { return handlePop(store, args, true) })
 	d.Register("RPOP", func(args [][]byte) RESP { return handlePop(store, args, false) })
+	d.Register("BLPOP", func(args [][]byte) RESP {
+		return handleBLPop(store, args)
+	})
 	d.Register("LRANGE", func(args [][]byte) RESP { return handleRange(store, args) })
 	d.Register("LLEN", func(args [][]byte) RESP { return handleListLen(store, args) })
 	d.Register("LINDEX", func(args [][]byte) RESP { return handleIndex(store, args) })
@@ -397,6 +401,64 @@ func handlePop(store *Store, args [][]byte, left bool) RESP {
 		return BulkString(values[0])
 	}
 	return bulkArray(values)
+}
+
+func handleBLPop(store *Store, args [][]byte) RESP {
+	if len(args) < 3 {
+		return ErrorString(
+			"ERR wrong number of arguments for 'blpop' command",
+		)
+	}
+
+	// Last argument is timeout in seconds.
+	timeoutSeconds, err := strconv.ParseFloat(
+		string(args[len(args)-1]),
+		64,
+	)
+
+	if err != nil || timeoutSeconds < 0 ||
+		math.IsNaN(timeoutSeconds) ||
+		math.IsInf(timeoutSeconds, 0) {
+		return ErrorString(
+			"ERR timeout is not a float or out of range",
+		)
+	}
+
+	if timeoutSeconds > float64(math.MaxInt64)/float64(time.Second) {
+		return ErrorString(
+			"ERR timeout is not a float or out of range",
+		)
+	}
+
+	timeout := time.Duration(
+		timeoutSeconds * float64(time.Second),
+	)
+
+	keys := make([]string, len(args)-2)
+
+	for i := 1; i < len(args)-1; i++ {
+		keys[i-1] = string(args[i])
+	}
+
+	key, value, found, wrongType := store.BLPop(keys, timeout)
+
+	if wrongType {
+		return ErrorString(
+			"WRONGTYPE Operation against a key holding the wrong kind of value",
+		)
+	}
+
+	if !found {
+		return RESP{
+			Type:  Array,
+			Count: -1,
+		}
+	}
+
+	return bulkArray([][]byte{
+		[]byte(key),
+		value,
+	})
 }
 
 func handleRange(store *Store, args [][]byte) RESP {
