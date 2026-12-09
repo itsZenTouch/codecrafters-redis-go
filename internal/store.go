@@ -5,8 +5,15 @@ import (
 	"time"
 )
 
+const (
+	StringKind = "string"
+	ListKind   = "list"
+)
+
 type Entry struct {
+	Kind      string
 	Values    []byte
+	List      [][]byte
 	ExpiresAt time.Time
 }
 
@@ -35,13 +42,18 @@ func (s *Store) ensureMap() {
 	}
 }
 
+func (s *Store) isExpired(entry Entry, now time.Time) bool {
+	return !entry.ExpiresAt.IsZero() && !now.Before(entry.ExpiresAt)
+}
+
+// purgeExpiredLocked removes an expired key. Caller must hold s.mu.
 func (s *Store) purgeExpiredLocked(key string, now time.Time) bool {
 	entry, exists := s.values[key]
 	if !exists {
 		return false
 	}
 
-	if !entry.ExpiresAt.IsZero() && !now.Before(entry.ExpiresAt) {
+	if s.isExpired(entry, now) {
 		delete(s.values, key)
 		return false
 	}
@@ -49,10 +61,12 @@ func (s *Store) purgeExpiredLocked(key string, now time.Time) bool {
 	return true
 }
 
+// Set stores a string without expiration, replacing any previous value and TTL.
 func (s *Store) Set(key string, value []byte) {
 	s.SetWithOption(key, value, time.Time{}, SetAlways, false)
 }
 
+// SetWithOptions atomically applies SET conditions and expiration.
 func (s *Store) SetWithOption(
 	key string,
 	value []byte,
@@ -80,6 +94,7 @@ func (s *Store) SetWithOption(
 	}
 
 	s.values[key] = Entry{
+		Kind:      StringKind,
 		Values:    copied,
 		ExpiresAt: expiresAt,
 	}
@@ -91,16 +106,185 @@ func copyBytes(value []byte) []byte {
 	return append([]byte(nil), value...)
 }
 
-// Get returns a copy of the value associated with key.
+// Get returns a copy of a string value. It reports false for missing keys and
+// keys whose value is not a string. Use GetString to distinguish those cases.
 func (s *Store) Get(key string) ([]byte, bool) {
+	value, exists, wrongType := s.GetString(key)
+	return value, exists && !wrongType
+}
+
+// GetString returns (value, exists, wrongType).
+func (s *Store) GetString(key string) ([]byte, bool, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.purgeExpiredLocked(key, time.Now()) {
+		return nil, false, false
+	}
+
+	entry := s.values[key]
+	if entry.Kind != StringKind {
+		return nil, true, true
+	}
+	return copyBytes(entry.Values), true, false
+}
+
+// Push inserts values at the left or right side of a list. The input order is
+// preserved for RPUSH; repeated LPUSH semantics are applied for the left side.
+// It returns the resulting length and whether the existing key had the wrong type.
+func (s *Store) Push(key string, values [][]byte, left bool) (int64, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureMap()
+
+	now := time.Now()
+	exists := s.purgeExpiredLocked(key, now)
+	entry := s.values[key]
+	if exists && entry.Kind != ListKind {
+		return 0, true
+	}
+
+	if !exists {
+		entry = Entry{Kind: ListKind, List: make([][]byte, 0, len(values))}
+	}
+
+	if left {
+		updated := make([][]byte, 0, len(entry.List)+len(values))
+		for i := len(values) - 1; i >= 0; i-- {
+			updated = append(updated, copyBytes(values[i]))
+		}
+		updated = append(updated, entry.List...)
+		entry.List = updated
+	} else {
+		for _, value := range values {
+			entry.List = append(entry.List, copyBytes(value))
+		}
+	}
+
+	s.values[key] = entry
+	return int64(len(entry.List)), false
+}
+
+// Pop removes up to count elements from one side. For right pops with count > 1,
+// the returned elements are ordered from the rightmost element inward.
+// It returns (values, keyExists, wrongType).
+func (s *Store) Pop(key string, count int, left bool) ([][]byte, bool, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	if !s.purgeExpiredLocked(key, time.Now()) {
-		return nil, false
+		return nil, false, false
 	}
 
-	return copyBytes(s.values[key].Values), true
+	entry := s.values[key]
+	if entry.Kind != ListKind {
+		return nil, true, true
+	}
+
+	if count <= 0 {
+		return [][]byte{}, true, false
+	}
+	if count > len(entry.List) {
+		count = len(entry.List)
+	}
+
+	popped := make([][]byte, count)
+	if left {
+		for i := 0; i < count; i++ {
+			popped[i] = copyBytes(entry.List[i])
+		}
+		entry.List = entry.List[count:]
+	} else {
+		for i := 0; i < count; i++ {
+			popped[i] = append([]byte(nil), entry.List[len(entry.List)-1-i]...)
+		}
+		entry.List = entry.List[:len(entry.List)-count]
+	}
+
+	if len(entry.List) == 0 {
+		delete(s.values, key)
+	} else {
+		s.values[key] = entry
+	}
+	return popped, true, false
+}
+
+// Range returns an inclusive LRANGE slice. Negative indexes are relative to the end.
+func (s *Store) Range(key string, start, stop int64) ([][]byte, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if !s.purgeExpiredLocked(key, time.Now()) {
+		return [][]byte{}, false
+	}
+	entry := s.values[key]
+	if entry.Kind != ListKind {
+		return nil, true
+	}
+
+	length := int64(len(entry.List))
+	if start < 0 {
+		start += length
+	}
+	if stop < 0 {
+		stop += length
+	}
+	if start < 0 {
+		start = 0
+	}
+	if stop >= length {
+		stop = length - 1
+	}
+	if length == 0 || stop >= length || start > stop {
+		return [][]byte{}, false
+	}
+
+	result := make([][]byte, 0, stop-start+1)
+	for i := start; i <= stop; i++ {
+		result = append(result, copyBytes(entry.List[i]))
+	}
+
+	return result, false
+}
+
+// ListLen returns (length, wrongType). A missing key has length zero.
+func (s *Store) ListLen(key string) (int64, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if !s.purgeExpiredLocked(key, time.Now()) {
+		return 0, false
+	}
+
+	entry := s.values[key]
+	if entry.Kind != ListKind {
+		return 0, true
+	}
+
+	return int64(len(entry.List)), false
+}
+
+// Index returns (value, exists, wrongType). Negative indexes count from the end.
+func (s *Store) Index(key string, index int64) ([]byte, bool, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if !s.purgeExpiredLocked(key, time.Now()) {
+		return nil, false, false
+	}
+	entry := s.values[key]
+	if entry.Kind != ListKind {
+		return nil, true, true
+	}
+
+	length := int64(len(entry.List))
+	if index < 0 {
+		index += length
+	}
+	if index < 0 || index >= length {
+		return nil, false, false
+	}
+
+	return copyBytes(entry.List[index]), true, false
 }
 
 // Del removes one or more keys.
@@ -144,14 +328,13 @@ func (s *Store) Exists(keys ...string) int64 {
 func (s *Store) Type(key string) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	if s.purgeExpiredLocked(key, time.Now()) {
-		return "string"
+	if !s.purgeExpiredLocked(key, time.Now()) {
+		return "none"
 	}
-
-	return "none"
+	return s.values[key].Kind
 }
 
+// Expire sets a relative expiration. A non-positive duration deletes the key.
 func (s *Store) Expire(key string, ttl time.Duration) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -173,6 +356,7 @@ func (s *Store) Expire(key string, ttl time.Duration) bool {
 	return true
 }
 
+// TTL returns -2 for missing/expired, -1 for persistent, otherwise floor(seconds).
 func (s *Store) TTL(key string) int64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()

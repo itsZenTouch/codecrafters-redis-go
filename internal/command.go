@@ -47,11 +47,9 @@ func NewDispatcherWithStore(store *Store) *Dispatcher {
 	d.Register("EXISTS", func(args [][]byte) RESP {
 		return handleExists(store, args)
 	})
-
 	d.Register("TYPE", func(args [][]byte) RESP {
 		return handleType(store, args)
 	})
-
 	d.Register("EXPIRE", func(args [][]byte) RESP {
 		return handleExpire(store, args)
 	})
@@ -61,6 +59,15 @@ func NewDispatcherWithStore(store *Store) *Dispatcher {
 	d.Register("PERSIST", func(args [][]byte) RESP {
 		return handlePersist(store, args)
 	})
+
+	// List commands
+	d.Register("LPUSH", func(args [][]byte) RESP { return handlePush(store, args, true) })
+	d.Register("RPUSH", func(args [][]byte) RESP { return handlePush(store, args, false) })
+	d.Register("LPOP", func(args [][]byte) RESP { return handlePop(store, args, true) })
+	d.Register("RPOP", func(args [][]byte) RESP { return handlePop(store, args, false) })
+	d.Register("LRANGE", func(args [][]byte) RESP { return handleRange(store, args) })
+	d.Register("LLEN", func(args [][]byte) RESP { return handleListLen(store, args) })
+	d.Register("LINDEX", func(args [][]byte) RESP { return handleIndex(store, args) })
 
 	return d
 }
@@ -235,12 +242,16 @@ func handleGet(store *Store, args [][]byte) RESP {
 
 	key := string(args[1])
 
-	value, exists := store.Get(key)
+	value, exists, wrongType := store.GetString(key)
+	if wrongType {
+		return ErrorString("WRONGTYPE Operation against a key holding the wrong kind of value")
+	}
 	if !exists {
 		return NullBulkString()
 	}
 
 	return BulkString(value)
+
 }
 
 func handleDel(store *Store, args [][]byte) RESP {
@@ -333,4 +344,117 @@ func handlePersist(store *Store, args [][]byte) RESP {
 	}
 
 	return IntegerValue(0)
+}
+
+func handlePush(store *Store, args [][]byte, left bool) RESP {
+	command := "rpush"
+	if left {
+		command = "lpush"
+	}
+	if len(args) < 3 {
+		return ErrorString("ERR wrong number of arguments for '" + command + "' command")
+	}
+
+	values := make([][]byte, len(args)-2)
+	for i := 2; i < len(args); i++ {
+		values[i-2] = args[i]
+	}
+
+	length, wrongType := store.Push(string(args[1]), values, left)
+	if wrongType {
+		return ErrorString("WRONGTYPE Operation against a key holding the wrong kind of value")
+	}
+	return IntegerValue(length)
+}
+
+func handlePop(store *Store, args [][]byte, left bool) RESP {
+	command := "rpop"
+	if left {
+		command = "lpop"
+	}
+	if len(args) != 2 && len(args) != 3 {
+		return ErrorString("ERR wrong number of arguments for '" + command + "' command")
+	}
+
+	count := 1
+	withCount := len(args) == 3
+	if withCount {
+		parsed, err := strconv.ParseInt(string(args[2]), 10, 64)
+		if err != nil || parsed < 0 || parsed > int64(int(^uint(0)>>1)) {
+			return ErrorString("ERR value is out of range")
+		}
+		count = int(parsed)
+	}
+
+	values, exists, wrongType := store.Pop(string(args[1]), count, left)
+	if wrongType {
+		return ErrorString("WRONGTYPE Operation against a key holding the wrong kind of value")
+	}
+	if !withCount {
+		if !exists || len(values) == 0 {
+			return NullBulkString()
+		}
+		return BulkString(values[0])
+	}
+	return bulkArray(values)
+}
+
+func handleRange(store *Store, args [][]byte) RESP {
+	if len(args) != 4 {
+		return ErrorString("ERR wrong number of arguments for 'lrange' command")
+	}
+	start, errStart := strconv.ParseInt(string(args[2]), 10, 64)
+	stop, errStop := strconv.ParseInt(string(args[3]), 10, 64)
+	if errStart != nil || errStop != nil {
+		return ErrorString("ERR value is not an integer or out of range")
+	}
+
+	values, wrongType := store.Range(string(args[1]), start, stop)
+	if wrongType {
+		return ErrorString("WRONGTYPE Operation against a key holding the wrong kind of value")
+	}
+	return bulkArray(values)
+}
+
+func handleListLen(store *Store, args [][]byte) RESP {
+	if len(args) != 2 {
+		return ErrorString("ERR wrong number of arguments for 'llen' command")
+	}
+	length, wrongType := store.ListLen(string(args[1]))
+	if wrongType {
+		return ErrorString("WRONGTYPE Operation against a key holding the wrong kind of value")
+	}
+	return IntegerValue(length)
+}
+
+func handleIndex(store *Store, args [][]byte) RESP {
+	if len(args) != 3 {
+		return ErrorString("ERR wrong number of arguments for 'lindex' command")
+	}
+	index, err := strconv.ParseInt(string(args[2]), 10, 64)
+	if err != nil {
+		return ErrorString("ERR value is not an integer or out of range")
+	}
+
+	value, exists, wrongType := store.Index(string(args[1]), index)
+	if wrongType {
+		return ErrorString("WRONGTYPE Operation against a key holding the wrong kind of value")
+	}
+	if !exists {
+		return NullBulkString()
+	}
+	return BulkString(value)
+}
+
+func bulkArray(values [][]byte) RESP {
+	var data []byte
+	for _, value := range values {
+		encoded, err := EncodeRESP(BulkString(value))
+		if err != nil {
+			// BulkString is always encodable; this is a defensive fallback.
+			return ErrorString("ERR could not encode list response")
+		}
+		data = append(data, encoded...)
+	}
+	return RESP{Type: Array, Count: len(values), Data: data}
 }
