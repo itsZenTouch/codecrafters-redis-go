@@ -73,6 +73,9 @@ func NewDispatcherWithStore(store *Store) *Dispatcher {
 	d.Register("LLEN", func(args [][]byte) RESP { return handleListLen(store, args) })
 	d.Register("LINDEX", func(args [][]byte) RESP { return handleIndex(store, args) })
 
+	// Stream commands
+	d.Register("XADD", func(args [][]byte) RESP { return handleXADD(store, args) })
+
 	return d
 }
 
@@ -506,6 +509,40 @@ func handleIndex(store *Store, args [][]byte) RESP {
 		return NullBulkString()
 	}
 	return BulkString(value)
+}
+
+func handleXADD(store *Store, args [][]byte) RESP {
+	if len(args) < 4 {
+		return ErrorString("ERR wrong number of arguments for 'xadd' command")
+	}
+	// args[3:] must be an even number of field/value arguments.
+	if (len(args)-3)%2 != 0 {
+		return ErrorString("ERR syntax error")
+	}
+
+	id, err := parseXADDID(string(args[2]))
+	if err != nil {
+		return ErrorString("ERR Invalid stream ID specified as stream command argument")
+	}
+
+	fields := make([][]byte, len(args)-3)
+	for i := 3; i < len(args); i++ {
+		fields[i-3] = args[i]
+	}
+
+	newID, idErr := store.AddStreamEntry(string(args[1]), id, fields)
+	switch idErr {
+	case StreamIDOK:
+		return BulkString([]byte(newID.String()))
+	case StreamIDWrongType:
+		return ErrorString("WRONGTYPE Operation against a key holding the wrong kind of value")
+	case StreamIDZero:
+		return ErrorString("ERR The ID specified in XADD must be greater than 0-0")
+	case StreamIDTooSmall:
+		return ErrorString("ERR The ID specified in XADD is equal or smaller than the target stream top item")
+	default:
+		return ErrorString("ERR Invalid stream ID specified as stream command argument")
+	}
 }
 
 func bulkArray(values [][]byte) RESP {

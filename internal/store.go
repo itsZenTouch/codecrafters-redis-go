@@ -1,6 +1,7 @@
 package internal
 
 import (
+	"errors"
 	"sync"
 	"time"
 )
@@ -8,12 +9,14 @@ import (
 const (
 	StringKind = "string"
 	ListKind   = "list"
+	StreamKind = "stream"
 )
 
 type Entry struct {
 	Kind      string
 	Values    []byte
 	List      [][]byte
+	Stream    []StreamEntry
 	ExpiresAt time.Time
 }
 
@@ -466,4 +469,83 @@ func (s *Store) Persist(key string) bool {
 	s.values[key] = entry
 
 	return true
+}
+
+// StreamIDError categorizes XADD ID validation failures so the command layer
+// can map each category to its Redis error message.
+type StreamIDError int
+
+const (
+	StreamIDOK StreamIDError = iota
+	StreamIDInvalid
+	StreamIDZero
+	StreamIDTooSmall
+	StreamIDWrongType
+)
+
+// errStreamIDTooSmall is returned internally when an explicit or partial ID
+// does not exceed the stream's top entry.
+var errStreamIDTooSmall = errors.New("stream ID is not greater than the top entry")
+
+// errStreamIDOverflow is returned internally when an auto-generated sequence
+// cannot be incremented.
+var errStreamIDOverflow = errors.New("stream ID sequence overflow")
+
+// AddStreamEntry appends one entry to the stream at key, creating the stream
+// if needed. The TTL of an existing stream is preserved. Auto IDs ("*" and
+// "<milliseconds>-*") are generated here, under the lock, against the current
+// top entry, so concurrent XADD calls always produce strictly increasing IDs.
+// It returns the ID of the new entry and a StreamIDError category (StreamIDOK
+// on success).
+func (s *Store) AddStreamEntry(key string, id parsedXADDID, fields [][]byte) (StreamID, StreamIDError) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureMap()
+
+	now := time.Now()
+	exists := s.purgeExpiredLocked(key, now)
+	entry := s.values[key]
+	if exists && entry.Kind != StreamKind {
+		return StreamID{}, StreamIDWrongType
+	}
+	if !exists {
+		entry = Entry{Kind: StreamKind}
+	}
+
+	top := zeroStreamID
+	if n := len(entry.Stream); n > 0 {
+		top = entry.Stream[n-1].ID
+	}
+
+	var newID StreamID
+	switch id.Kind {
+	case autoStreamIDFull:
+		newID = resolveFullAutoID(uint64(now.UnixMilli()), top)
+	case autoStreamIDPartial:
+		resolved, err := resolvePartialID(id.Milliseconds, top)
+		if err != nil {
+			if errors.Is(err, errStreamIDOverflow) {
+				return StreamID{}, StreamIDInvalid
+			}
+			return StreamID{}, StreamIDTooSmall
+		}
+		newID = resolved
+	default:
+		if id.ID == zeroStreamID {
+			return StreamID{}, StreamIDZero
+		}
+		if id.ID.Compare(top) <= 0 {
+			return StreamID{}, StreamIDTooSmall
+		}
+		newID = id.ID
+	}
+
+	copied := make([][]byte, len(fields))
+	for i, field := range fields {
+		copied[i] = copyBytes(field)
+	}
+	entry.Stream = append(entry.Stream, StreamEntry{ID: newID, Fields: copied})
+	s.values[key] = entry
+	s.cond.Broadcast()
+	return newID, StreamIDOK
 }
