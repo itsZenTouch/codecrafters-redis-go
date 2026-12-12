@@ -130,6 +130,36 @@ func parseXADDID(s string) (parsedXADDID, error) {
 	return parsedXADDID{Kind: autoStreamIDNone, ID: id}, nil
 }
 
+// maxStreamID is the largest possible ID, used by the "+" XRANGE bound.
+var maxStreamID = StreamID{Milliseconds: math.MaxUint64, Sequence: math.MaxUint64}
+
+// parseStreamRangeID parses one XRANGE bound: "-" resolves to the smallest
+// possible ID (0-0), "+" to the largest (MaxUint64-MaxUint64), a bare
+// "<milliseconds>" to "<milliseconds>-0" for a start bound or
+// "<milliseconds>-MaxUint64" for an end bound, and anything else must be an
+// explicit "<milliseconds>-<sequence>" ID. This is separate from parseXADDID
+// so XADD parsing behavior is unchanged.
+func parseStreamRangeID(s string, isStart bool) (StreamID, error) {
+	switch s {
+	case "-":
+		return zeroStreamID, nil
+	case "+":
+		return maxStreamID, nil
+	}
+	if !strings.Contains(s, "-") {
+		milliseconds, err := parseStreamIDPart(s)
+		if err != nil {
+			return StreamID{}, err
+		}
+		sequence := uint64(0)
+		if !isStart {
+			sequence = math.MaxUint64
+		}
+		return StreamID{Milliseconds: milliseconds, Sequence: sequence}, nil
+	}
+	return parseStreamID(s)
+}
+
 // resolvePartialID resolves a "<milliseconds>-*" ID against the stream's
 // current top entry (zeroStreamID for an empty stream). The caller must
 // guarantee the result is greater than top; it errors if the sequence would

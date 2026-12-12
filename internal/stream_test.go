@@ -146,6 +146,257 @@ func TestResolveFullAutoID(t *testing.T) {
 	}
 }
 
+func TestParseStreamRangeID(t *testing.T) {
+	// "-" is the smallest possible ID, "+" the largest.
+	if id, err := parseStreamRangeID("-", true); err != nil || id != zeroStreamID {
+		t.Errorf("parseStreamRangeID(\"-\", true) = %v, %v; want 0-0", id, err)
+	}
+	if id, err := parseStreamRangeID("+", false); err != nil || id != maxStreamID {
+		t.Errorf("parseStreamRangeID(\"+\", false) = %v, %v; want %v", id, err, maxStreamID)
+	}
+	// Explicit IDs parse as-is, independent of bound position.
+	if id, err := parseStreamRangeID("123-4", true); err != nil || id != (StreamID{123, 4}) {
+		t.Errorf("parseStreamRangeID(\"123-4\") = %v, %v; want 123-4", id, err)
+	}
+	// Bare milliseconds: start bound gets sequence 0, end bound max sequence.
+	if id, _ := parseStreamRangeID("123", true); id != (StreamID{123, 0}) {
+		t.Errorf("bare start = %v, want 123-0", id)
+	}
+	if id, _ := parseStreamRangeID("123", false); id != (StreamID{123, math.MaxUint64}) {
+		t.Errorf("bare end = %v, want 123-%d", id, uint64(math.MaxUint64))
+	}
+	for _, input := range []string{"", "abc", "1-2-3", "-1-2", "18446744073709551616", "1-*", "*-1", "1.5-2"} {
+		if _, err := parseStreamRangeID(input, true); err == nil {
+			t.Errorf("parseStreamRangeID(%q) unexpectedly succeeded", input)
+		}
+	}
+}
+
+// seedStream adds three temperature entries plus one multi-field entry.
+func seedStream(t *testing.T, store *Store, key string) {
+	t.Helper()
+	entries := []struct {
+		id     string
+		fields []string
+	}{
+		{"1-0", []string{"temperature", "20"}},
+		{"2-0", []string{"temperature", "25", "humidity", "60"}},
+		{"3-0", []string{"temperature", "30"}},
+	}
+	for _, e := range entries {
+		fields := make([][]byte, len(e.fields))
+		for i, f := range e.fields {
+			fields[i] = []byte(f)
+		}
+		if _, code := store.AddStreamEntry(key, mustParseXADDID(t, e.id), fields); code != StreamIDOK {
+			t.Fatalf("seed XADD %s code = %v", e.id, code)
+		}
+	}
+}
+
+func idsOf(entries []StreamEntry) []string {
+	out := make([]string, len(entries))
+	for i, e := range entries {
+		out[i] = e.ID.String()
+	}
+	return out
+}
+
+func TestStoreRangeStream(t *testing.T) {
+	store := NewStore()
+	seedStream(t, store, "mystream")
+
+	// Full range.
+	entries, wrongType := store.RangeStream("mystream", zeroStreamID, maxStreamID, -1)
+	if wrongType {
+		t.Fatal("RangeStream wrongType = true, want false")
+	}
+	if got := idsOf(entries); len(got) != 3 || got[0] != "1-0" || got[1] != "2-0" || got[2] != "3-0" {
+		t.Fatalf("full range IDs = %v", got)
+	}
+	// Multi-field entry keeps order and duplicates intact.
+	if len(entries[1].Fields) != 4 || string(entries[1].Fields[2]) != "humidity" || string(entries[1].Fields[3]) != "60" {
+		t.Fatalf("entry 2-0 fields = %q, want [temperature 25 humidity 60]", entries[1].Fields)
+	}
+
+	// Inclusive bounds.
+	entries, _ = store.RangeStream("mystream", StreamID{1, 0}, StreamID{2, 0}, -1)
+	if got := idsOf(entries); len(got) != 2 || got[0] != "1-0" || got[1] != "2-0" {
+		t.Errorf("inclusive range IDs = %v, want [1-0 2-0]", got)
+	}
+
+	// Start == end.
+	entries, _ = store.RangeStream("mystream", StreamID{2, 0}, StreamID{2, 0}, -1)
+	if got := idsOf(entries); len(got) != 1 || got[0] != "2-0" {
+		t.Errorf("start==end IDs = %v, want [2-0]", got)
+	}
+
+	// Start > end: empty, no panic.
+	entries, _ = store.RangeStream("mystream", StreamID{3, 0}, StreamID{1, 0}, -1)
+	if len(entries) != 0 {
+		t.Errorf("start>end IDs = %v, want empty", idsOf(entries))
+	}
+
+	// Range with no matching entries.
+	entries, _ = store.RangeStream("mystream", StreamID{4, 0}, maxStreamID, -1)
+	if len(entries) != 0 {
+		t.Errorf("no-match range IDs = %v, want empty", idsOf(entries))
+	}
+
+	// COUNT caps the result; a negative count means unlimited, zero means none.
+	entries, _ = store.RangeStream("mystream", zeroStreamID, maxStreamID, 2)
+	if got := idsOf(entries); len(got) != 2 || got[1] != "2-0" {
+		t.Errorf("COUNT 2 IDs = %v, want [1-0 2-0]", got)
+	}
+	entries, _ = store.RangeStream("mystream", zeroStreamID, maxStreamID, -1)
+	if len(entries) != 3 {
+		t.Errorf("COUNT -1 (unlimited) len = %d, want 3", len(entries))
+	}
+	entries, _ = store.RangeStream("mystream", zeroStreamID, maxStreamID, 0)
+	if len(entries) != 0 {
+		t.Errorf("COUNT 0 len = %d, want 0", len(entries))
+	}
+
+	// Reading must not mutate the stream, and returned entries are deep copies.
+	// Re-fetch a non-empty range first: the COUNT 0 check above overwrote
+	// entries with an empty slice, so entries[0] would panic here.
+	entries, _ = store.RangeStream("mystream", zeroStreamID, maxStreamID, -1)
+	if len(entries) == 0 {
+		t.Fatal("RangeStream for deep-copy check returned no entries")
+	}
+	entries[0].Fields[1][0] = '9'
+	stored := store.values["mystream"].Stream[0].Fields[1]
+	if string(stored) != "20" {
+		t.Errorf("mutation leaked into stored stream: field = %q, want 20", stored)
+	}
+
+	// Missing key: empty, not wrong type.
+	entries, wrongType = store.RangeStream("unknown", zeroStreamID, maxStreamID, -1)
+	if wrongType || len(entries) != 0 || entries == nil {
+		t.Errorf("missing key = (%v, %v), want ([], false)", entries, wrongType)
+	}
+}
+
+func TestStoreRangeStreamWrongTypeAndExpiry(t *testing.T) {
+	store := NewStore()
+	store.Set("str", []byte("v"))
+	store.Push("lst", [][]byte{[]byte("e")}, false)
+
+	for _, key := range []string{"str", "lst"} {
+		if _, wrongType := store.RangeStream(key, zeroStreamID, maxStreamID, -1); !wrongType {
+			t.Errorf("RangeStream(%s) wrongType = false, want true", key)
+		}
+	}
+
+	seedStream(t, store, "exp")
+	store.Expire("exp", -time.Second)
+	entries, wrongType := store.RangeStream("exp", zeroStreamID, maxStreamID, -1)
+	if wrongType || len(entries) != 0 {
+		t.Errorf("expired stream = (%v, %v), want ([], false)", idsOf(entries), wrongType)
+	}
+}
+
+func execCmd(t *testing.T, d *Dispatcher, args ...string) RESP {
+	t.Helper()
+	elements := make([][]byte, len(args))
+	for i, a := range args {
+		elements[i] = []byte(a)
+	}
+	req := bulkArray(elements)
+	return d.Execute(req)
+}
+
+func decodeErr(t *testing.T, r RESP) string {
+	t.Helper()
+	if r.Type != Error {
+		t.Fatalf("expected error reply, got %+v", r)
+	}
+	return string(r.Data)
+}
+
+func TestHandleXRange(t *testing.T) {
+	store := NewStore()
+	d := NewDispatcherWithStore(store)
+	seedStream(t, store, "mystream")
+	store.Push("alist", [][]byte{[]byte("x")}, false)
+
+	// Normal full range via "-" "+": verify exact nested RESP bytes.
+	resp := execCmd(t, d, "XRANGE", "mystream", "-", "+")
+	encoded, err := EncodeRESP(resp)
+	if err != nil {
+		t.Fatalf("EncodeRESP: %v", err)
+	}
+	want := "*3\r\n" +
+		"*2\r\n$3\r\n1-0\r\n*2\r\n$11\r\ntemperature\r\n$2\r\n20\r\n" +
+		"*2\r\n$3\r\n2-0\r\n*4\r\n$11\r\ntemperature\r\n$2\r\n25\r\n$8\r\nhumidity\r\n$2\r\n60\r\n" +
+		"*2\r\n$3\r\n3-0\r\n*2\r\n$11\r\ntemperature\r\n$2\r\n30\r\n"
+	if string(encoded) != want {
+		t.Errorf("XRANGE - + bytes =\n%q\nwant:\n%q", encoded, want)
+	}
+
+	// Explicit inclusive range.
+	resp = execCmd(t, d, "XRANGE", "mystream", "1-0", "2-0")
+	encoded, _ = EncodeRESP(resp)
+	if !contains(string(encoded), "2-0") || contains(string(encoded), "3-0") {
+		t.Errorf("XRANGE 1-0 2-0 = %q, want only 1-0 and 2-0", encoded)
+	}
+
+	// COUNT limits results.
+	resp = execCmd(t, d, "XRANGE", "mystream", "-", "+", "COUNT", "1")
+	encoded, _ = EncodeRESP(resp)
+	if string(encoded) != "*1\r\n*2\r\n$3\r\n1-0\r\n*2\r\n$11\r\ntemperature\r\n$2\r\n20\r\n" {
+		t.Errorf("XRANGE COUNT 1 = %q", encoded)
+	}
+
+	// Empty range, missing key: "*0\r\n".
+	for _, args := range [][]string{
+		{"XRANGE", "mystream", "4-0", "+"},
+		{"XRANGE", "unknown", "-", "+"},
+		{"XRANGE", "mystream", "3-0", "1-0"},
+		{"XRANGE", "mystream", "-", "+", "COUNT", "0"},
+	} {
+		encoded, _ = EncodeRESP(execCmd(t, d, args...))
+		if string(encoded) != "*0\r\n" {
+			t.Errorf("%v = %q, want %q", args, encoded, "*0\r\n")
+		}
+	}
+
+	// Wrong type (list key).
+	if msg := decodeErr(t, execCmd(t, d, "XRANGE", "alist", "-", "+")); msg != "WRONGTYPE Operation against a key holding the wrong kind of value" {
+		t.Errorf("XRANGE on list error = %q", msg)
+	}
+
+	// Invalid arguments.
+	cases := []struct {
+		args []string
+		want string
+	}{
+		{[]string{"XRANGE", "mystream", "-"}, "ERR wrong number of arguments for 'xrange' command"},
+		{[]string{"XRANGE", "mystream", "-", "+", "COUNT"}, "ERR wrong number of arguments for 'xrange' command"},
+		{[]string{"XRANGE", "mystream", "-", "+", "FOO", "1"}, "ERR syntax error"},
+		{[]string{"XRANGE", "mystream", "bogus", "+"}, "ERR Invalid stream ID specified as stream command argument"},
+		{[]string{"XRANGE", "mystream", "-", "bogus"}, "ERR Invalid stream ID specified as stream command argument"},
+		{[]string{"XRANGE", "mystream", "-", "+", "COUNT", "abc"}, "ERR value is not an integer or out of range"},
+		{[]string{"XRANGE", "mystream", "-", "+", "COUNT", "-1"}, "ERR COUNT must be greater than 0"},
+	}
+	for _, c := range cases {
+		if msg := decodeErr(t, execCmd(t, d, c.args...)); msg != c.want {
+			t.Errorf("%v error = %q, want %q", c.args, msg, c.want)
+		}
+	}
+}
+
+func contains(s, sub string) bool {
+	return len(s) >= len(sub) && (func() bool {
+		for i := 0; i+len(sub) <= len(s); i++ {
+			if s[i:i+len(sub)] == sub {
+				return true
+			}
+		}
+		return false
+	})()
+}
+
 func TestStoreAddStreamEntry(t *testing.T) {
 	store := NewStore()
 

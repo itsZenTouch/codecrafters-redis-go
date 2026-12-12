@@ -75,6 +75,7 @@ func NewDispatcherWithStore(store *Store) *Dispatcher {
 
 	// Stream commands
 	d.Register("XADD", func(args [][]byte) RESP { return handleXADD(store, args) })
+	d.Register("XRANGE", func(args [][]byte) RESP { return handleXRange(store, args) })
 
 	return d
 }
@@ -543,6 +544,70 @@ func handleXADD(store *Store, args [][]byte) RESP {
 	default:
 		return ErrorString("ERR Invalid stream ID specified as stream command argument")
 	}
+}
+
+func handleXRange(store *Store, args [][]byte) RESP {
+	// XRANGE key start end [COUNT count]
+	if len(args) != 4 && len(args) != 6 {
+		return ErrorString("ERR wrong number of arguments for 'xrange' command")
+	}
+
+	start, err := parseStreamRangeID(string(args[2]), true)
+	if err != nil {
+		return ErrorString("ERR Invalid stream ID specified as stream command argument")
+	}
+	end, err := parseStreamRangeID(string(args[3]), false)
+	if err != nil {
+		return ErrorString("ERR Invalid stream ID specified as stream command argument")
+	}
+
+	count := int64(-1) // no COUNT given: unlimited
+	if len(args) == 6 {
+		if !strings.EqualFold(string(args[4]), "COUNT") {
+			return ErrorString("ERR syntax error")
+		}
+		parsed, err := strconv.ParseInt(string(args[5]), 10, 64)
+		if err != nil {
+			return ErrorString("ERR value is not an integer or out of range")
+		}
+		if parsed < 0 {
+			return ErrorString("ERR COUNT must be greater than 0")
+		}
+		count = parsed
+	}
+
+	entries, wrongType := store.RangeStream(string(args[1]), start, end, count)
+	if wrongType {
+		return ErrorString("WRONGTYPE Operation against a key holding the wrong kind of value")
+	}
+
+	// Nested reply: *N[ *2[$id, *M[$field,$value,...]] ... ]. The encoder's
+	// Array branch re-parses Data recursively, so children are pre-encoded
+	// bottom-up (same approach as bulkArray). An empty entries slice yields
+	// an empty array, Count 0, Data nil -> "*0\r\n".
+	if len(entries) == 0 {
+		return RESP{Type: Array, Count: 0}
+	}
+	var data []byte
+	for _, entry := range entries {
+		fieldsRESP := bulkArray(entry.Fields)
+		fieldsEncoded, err := EncodeRESP(fieldsRESP)
+		if err != nil {
+			return ErrorString("ERR could not encode stream response")
+		}
+		idEncoded, err := EncodeRESP(BulkString([]byte(entry.ID.String())))
+		if err != nil {
+			return ErrorString("ERR could not encode stream response")
+		}
+		innerData := append(append([]byte{}, idEncoded...), fieldsEncoded...)
+		inner := RESP{Type: Array, Count: 2, Data: innerData}
+		encoded, err := EncodeRESP(inner)
+		if err != nil {
+			return ErrorString("ERR could not encode stream response")
+		}
+		data = append(data, encoded...)
+	}
+	return RESP{Type: Array, Count: len(entries), Data: data}
 }
 
 func bulkArray(values [][]byte) RESP {

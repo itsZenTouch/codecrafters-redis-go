@@ -549,3 +549,46 @@ func (s *Store) AddStreamEntry(key string, id parsedXADDID, fields [][]byte) (St
 	s.cond.Broadcast()
 	return newID, StreamIDOK
 }
+
+// RangeStream returns deep copies of the stream entries whose IDs lie within
+// the inclusive range [start, end], in ascending ID order (the order entries
+// are stored). A negative count means no limit; a count of zero returns no
+// entries (mirroring XRANGE ... COUNT 0). It returns (entries, wrongType);
+// a missing or expired key yields an empty, non-nil slice with wrongType
+// false.
+func (s *Store) RangeStream(key string, start, end StreamID, count int64) ([]StreamEntry, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if !s.purgeExpiredLocked(key, time.Now()) {
+		return []StreamEntry{}, false
+	}
+	entry := s.values[key]
+	if entry.Kind != StreamKind {
+		return nil, true
+	}
+	if count == 0 {
+		return []StreamEntry{}, false
+	}
+
+	// Entries are stored in strictly ascending ID order (XADD invariant),
+	// so a linear scan stopping at the first ID beyond end is correct.
+	result := []StreamEntry{}
+	for _, candidate := range entry.Stream {
+		if candidate.ID.Compare(end) > 0 {
+			break
+		}
+		if candidate.ID.Compare(start) < 0 {
+			continue
+		}
+		fields := make([][]byte, len(candidate.Fields))
+		for i, field := range candidate.Fields {
+			fields[i] = copyBytes(field)
+		}
+		result = append(result, StreamEntry{ID: candidate.ID, Fields: fields})
+		if count > 0 && int64(len(result)) >= count {
+			break
+		}
+	}
+	return result, false
+}
