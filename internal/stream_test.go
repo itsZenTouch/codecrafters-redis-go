@@ -567,3 +567,340 @@ func TestStoreAddStreamEntryConcurrent(t *testing.T) {
 		}
 	}
 }
+
+func TestParseStreamXReadID(t *testing.T) {
+	// "$" is reported separately for Store-side resolution.
+	id, isDollar, err := parseStreamXReadID("$")
+	if err != nil || !isDollar {
+		t.Errorf("parseStreamXReadID(\"$\") = %v, %v, %v; want _, true, nil", id, isDollar, err)
+	}
+	// Explicit IDs pass through.
+	if id, isDollar, err := parseStreamXReadID("123-4"); err != nil || isDollar || id != (StreamID{123, 4}) {
+		t.Errorf("parseStreamXReadID(\"123-4\") = %v, %v, %v; want 123-4, false, nil", id, isDollar, err)
+	}
+	// "0" and "0-0" both mean "from the beginning".
+	for _, s := range []string{"0", "0-0"} {
+		if id, isDollar, err := parseStreamXReadID(s); err != nil || isDollar || id != zeroStreamID {
+			t.Errorf("parseStreamXReadID(%q) = %v, %v, %v; want 0-0, false, nil", s, id, isDollar, err)
+		}
+	}
+	// Bare milliseconds get sequence 0.
+	if id, _, err := parseStreamXReadID("123"); err != nil || id != (StreamID{123, 0}) {
+		t.Errorf("parseStreamXReadID(\"123\") = %v, %v; want 123-0", id, err)
+	}
+	for _, s := range []string{"", "-", "+", "abc", "1-2-3", "-1-2", "*-1", "18446744073709551616"} {
+		if _, _, err := parseStreamXReadID(s); err == nil {
+			t.Errorf("parseStreamXReadID(%q) unexpectedly succeeded", s)
+		}
+	}
+}
+
+func TestStoreReadStreams(t *testing.T) {
+	store := NewStore()
+	seedStream(t, store, "mystream")
+	seedStream(t, store, "other")
+
+	// Single stream, exclusive start: entries strictly after 1-0.
+	results, wrongType := store.ReadStreams(
+		[]string{"mystream"}, []StreamID{{1, 0}}, []bool{false}, -1, nil)
+	if wrongType || len(results) != 1 || results[0].Key != "mystream" {
+		t.Fatalf("single read = %+v, wrongType=%v", results, wrongType)
+	}
+	if got := idsOf(results[0].Entries); len(got) != 2 || got[0] != "2-0" || got[1] != "3-0" {
+		t.Errorf("single read IDs = %v, want [2-0 3-0] (exclusive)", got)
+	}
+
+	// XREAD is non-destructive: reading again yields the same entries.
+	again, _ := store.ReadStreams([]string{"mystream"}, []StreamID{{1, 0}}, []bool{false}, -1, nil)
+	if len(again) != 1 || len(again[0].Entries) != 2 {
+		t.Errorf("second read = %+v, want same 2 entries", again)
+	}
+
+	// Start at top: nothing new.
+	results, _ = store.ReadStreams([]string{"mystream"}, []StreamID{{3, 0}}, []bool{false}, -1, nil)
+	if len(results) != 0 {
+		t.Errorf("read at top = %+v, want empty", results)
+	}
+
+	// Multiple streams: only streams with new entries appear, in request order.
+	results, _ = store.ReadStreams(
+		[]string{"other", "mystream", "missing"},
+		[]StreamID{{3, 0}, {0, 0}, {0, 0}},
+		[]bool{false, false, false}, -1, nil)
+	if len(results) != 1 || results[0].Key != "mystream" || len(results[0].Entries) != 3 {
+		t.Errorf("multi read = %+v, want only mystream with 3 entries", results)
+	}
+
+	// COUNT caps entries per stream.
+	results, _ = store.ReadStreams([]string{"mystream"}, []StreamID{{0, 0}}, []bool{false}, 1, nil)
+	if len(results) != 1 || len(results[0].Entries) != 1 || results[0].Entries[0].ID.String() != "1-0" {
+		t.Errorf("COUNT 1 read = %+v, want only 1-0", results)
+	}
+
+	// COUNT 0 (via the handler) means no entries; here negative = unlimited.
+	results, _ = store.ReadStreams([]string{"mystream"}, []StreamID{{0, 0}}, []bool{false}, 0, nil)
+	if len(results) != 0 {
+		t.Errorf("COUNT 0 read = %+v, want empty", results)
+	}
+
+	// "$" resolves to the current top: existing entries are excluded.
+	results, _ = store.ReadStreams([]string{"mystream"}, []StreamID{}, []bool{true}, -1, nil)
+	if len(results) != 0 {
+		t.Errorf("$ read on populated stream = %+v, want empty", results)
+	}
+
+	// "$" on a missing stream behaves as 0-0, so a non-blocking read is empty
+	// (covered again by blocking tests below).
+	results, _ = store.ReadStreams([]string{"nope"}, []StreamID{}, []bool{true}, -1, nil)
+	if len(results) != 0 {
+		t.Errorf("$ read on missing stream = %+v, want empty", results)
+	}
+
+	// Deep copies: mutating results must not corrupt the stored stream.
+	results, _ = store.ReadStreams([]string{"mystream"}, []StreamID{{0, 0}}, []bool{false}, -1, nil)
+	results[0].Entries[0].Fields[1][0] = '9'
+	if stored := store.values["mystream"].Stream[0].Fields[1]; string(stored) != "20" {
+		t.Errorf("mutation leaked: stored field = %q, want 20", stored)
+	}
+
+	// WRONGTYPE for non-stream keys (immediate, even when blocking).
+	store.Set("str", []byte("v"))
+	store.Push("lst", [][]byte{[]byte("e")}, false)
+	zero := time.Duration(0)
+	for _, key := range []string{"str", "lst"} {
+		if _, wrongType := store.ReadStreams([]string{key}, []StreamID{{0, 0}}, []bool{false}, -1, &zero); !wrongType {
+			t.Errorf("ReadStreams(%s) wrongType = false, want true", key)
+		}
+		if _, wrongType := store.ReadStreams([]string{key}, []StreamID{{0, 0}}, []bool{false}, -1, nil); !wrongType {
+			t.Errorf("ReadStreams(%s, non-blocking) wrongType = false, want true", key)
+		}
+	}
+
+	// Expired stream is treated as missing.
+	seedStream(t, store, "exp")
+	store.Expire("exp", -time.Second)
+	results, wrongType = store.ReadStreams([]string{"exp"}, []StreamID{{0, 0}}, []bool{false}, -1, nil)
+	if wrongType || len(results) != 0 {
+		t.Errorf("expired stream read = (%+v, %v), want empty", results, wrongType)
+	}
+}
+
+func TestStoreReadStreamsBlocking(t *testing.T) {
+	// BLOCK with timeout, data arrives before deadline.
+	t.Run("block with timeout gets data", func(t *testing.T) {
+		store := NewStore()
+		timeout := 5 * time.Second
+		done := make(chan []streamReadResult, 1)
+		go func() {
+			results, _ := store.ReadStreams([]string{"s"}, []StreamID{{0, 0}}, []bool{false}, -1, &timeout)
+			done <- results
+		}()
+		time.Sleep(50 * time.Millisecond)
+		if _, code := store.AddStreamEntry("s", mustParseXADDID(t, "1-0"), [][]byte{[]byte("f"), []byte("v")}); code != StreamIDOK {
+			t.Fatalf("XADD code = %v", code)
+		}
+		results := <-done
+		if len(results) != 1 || len(results[0].Entries) != 1 || results[0].Entries[0].ID.String() != "1-0" {
+			t.Fatalf("blocking read = %+v, want one entry 1-0", results)
+		}
+	})
+
+	// BLOCK with timeout expires with no data.
+	t.Run("block timeout returns empty", func(t *testing.T) {
+		store := NewStore()
+		timeout := 80 * time.Millisecond
+		start := time.Now()
+		results, wrongType := store.ReadStreams([]string{"s"}, []StreamID{{0, 0}}, []bool{false}, -1, &timeout)
+		if wrongType || len(results) != 0 {
+			t.Fatalf("timeout read = (%+v, %v), want empty", results, wrongType)
+		}
+		if elapsed := time.Since(start); elapsed < 70*time.Millisecond {
+			t.Errorf("returned too early after %v, want ~80ms block", elapsed)
+		}
+	})
+
+	// BLOCK 0 waits indefinitely until data arrives.
+	t.Run("block zero waits for data", func(t *testing.T) {
+		store := NewStore()
+		timeout := time.Duration(0)
+		done := make(chan []streamReadResult, 1)
+		go func() {
+			results, _ := store.ReadStreams([]string{"s"}, []StreamID{{0, 0}}, []bool{false}, -1, &timeout)
+			done <- results
+		}()
+		select {
+		case <-done:
+			t.Fatal("BLOCK 0 returned before any data arrived")
+		case <-time.After(80 * time.Millisecond):
+		}
+		if _, code := store.AddStreamEntry("s", mustParseXADDID(t, "7-0"), [][]byte{[]byte("f"), []byte("v")}); code != StreamIDOK {
+			t.Fatalf("XADD code = %v", code)
+		}
+		select {
+		case results := <-done:
+			if len(results) != 1 || results[0].Entries[0].ID.String() != "7-0" {
+				t.Fatalf("BLOCK 0 read = %+v, want 7-0", results)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("BLOCK 0 did not wake after XADD")
+		}
+	})
+
+	// "$" with BLOCK: pre-existing entries are excluded, only the entry
+	// added after the read started is delivered.
+	t.Run("dollar excludes existing, delivers new", func(t *testing.T) {
+		store := NewStore()
+		seedStream(t, store, "s")
+		timeout := 5 * time.Second
+		done := make(chan []streamReadResult, 1)
+		go func() {
+			results, _ := store.ReadStreams([]string{"s"}, []StreamID{}, []bool{true}, -1, &timeout)
+			done <- results
+		}()
+		time.Sleep(50 * time.Millisecond)
+		if _, code := store.AddStreamEntry("s", mustParseXADDID(t, "4-0"), [][]byte{[]byte("temperature"), []byte("35")}); code != StreamIDOK {
+			t.Fatalf("XADD code = %v", code)
+		}
+		results := <-done
+		if len(results) != 1 || len(results[0].Entries) != 1 || results[0].Entries[0].ID.String() != "4-0" {
+			t.Fatalf("$ blocking read = %+v, want only 4-0", results)
+		}
+	})
+
+	// "$" on a not-yet-existing stream: resolves to 0-0, later XADD delivered.
+	t.Run("dollar on missing stream", func(t *testing.T) {
+		store := NewStore()
+		timeout := 5 * time.Second
+		done := make(chan []streamReadResult, 1)
+		go func() {
+			results, _ := store.ReadStreams([]string{"later"}, []StreamID{}, []bool{true}, -1, &timeout)
+			done <- results
+		}()
+		time.Sleep(50 * time.Millisecond)
+		if _, code := store.AddStreamEntry("later", mustParseXADDID(t, "1-0"), [][]byte{[]byte("f"), []byte("v")}); code != StreamIDOK {
+			t.Fatalf("XADD code = %v", code)
+		}
+		results := <-done
+		if len(results) != 1 || results[0].Key != "later" || results[0].Entries[0].ID.String() != "1-0" {
+			t.Fatalf("$ missing-stream read = %+v, want later/1-0", results)
+		}
+	})
+}
+
+func TestHandleXRead(t *testing.T) {
+	store := NewStore()
+	d := NewDispatcherWithStore(store)
+	seedStream(t, store, "mystream")
+	seedStream(t, store, "other")
+	store.Push("alist", [][]byte{[]byte("x")}, false)
+
+	// Single stream from the beginning: exact nested RESP bytes.
+	resp := execCmd(t, d, "XREAD", "STREAMS", "mystream", "0")
+	encoded, err := EncodeRESP(resp)
+	if err != nil {
+		t.Fatalf("EncodeRESP: %v", err)
+	}
+	want := "*1\r\n*2\r\n$8\r\nmystream\r\n*3\r\n" +
+		"*2\r\n$3\r\n1-0\r\n*2\r\n$11\r\ntemperature\r\n$2\r\n20\r\n" +
+		"*2\r\n$3\r\n2-0\r\n*4\r\n$11\r\ntemperature\r\n$2\r\n25\r\n$8\r\nhumidity\r\n$2\r\n60\r\n" +
+		"*2\r\n$3\r\n3-0\r\n*2\r\n$11\r\ntemperature\r\n$2\r\n30\r\n"
+	if string(encoded) != want {
+		t.Errorf("XREAD single bytes =\n%q\nwant:\n%q", encoded, want)
+	}
+
+	// Exclusive start ID.
+	resp = execCmd(t, d, "XREAD", "STREAMS", "mystream", "1-0")
+	encoded, _ = EncodeRESP(resp)
+	if contains(string(encoded), "$3\r\n1-0\r\n") || !contains(string(encoded), "2-0") {
+		t.Errorf("XREAD STREAMS mystream 1-0 = %q, want entries after 1-0 only", encoded)
+	}
+
+	// Multiple streams; key/id pairs are positional (mystream<-3-0 yields
+	// nothing, other<-2-0 yields 3-0), so only "other" appears.
+	resp = execCmd(t, d, "XREAD", "STREAMS", "mystream", "other", "3-0", "2-0")
+	encoded, _ = EncodeRESP(resp)
+	if !contains(string(encoded), "$5\r\nother\r\n") || !contains(string(encoded), "$3\r\n3-0\r\n") || contains(string(encoded), "mystream") {
+		t.Errorf("XREAD multi = %q, want only other entry 3-0", encoded)
+	}
+
+	// COUNT option.
+	resp = execCmd(t, d, "XREAD", "COUNT", "1", "STREAMS", "mystream", "0")
+	encoded, _ = EncodeRESP(resp)
+	if !contains(string(encoded), "1-0") || contains(string(encoded), "2-0") {
+		t.Errorf("XREAD COUNT 1 = %q, want only 1-0", encoded)
+	}
+
+	// Non-blocking with nothing new -> null array.
+	for _, args := range [][]string{
+		{"XREAD", "STREAMS", "mystream", "3-0"},
+		{"XREAD", "STREAMS", "unknown", "0"},
+		{"XREAD", "STREAMS", "mystream", "$"},
+		{"XREAD", "COUNT", "0", "STREAMS", "mystream", "0"},
+	} {
+		encoded, _ = EncodeRESP(execCmd(t, d, args...))
+		if string(encoded) != "*-1\r\n" {
+			t.Errorf("%v = %q, want %q", args, encoded, "*-1\r\n")
+		}
+	}
+
+	// BLOCK with a short timeout and no data -> null array, after waiting.
+	start := time.Now()
+	encoded, _ = EncodeRESP(execCmd(t, d, "XREAD", "BLOCK", "80", "STREAMS", "mystream", "$"))
+	if string(encoded) != "*-1\r\n" {
+		t.Errorf("XREAD BLOCK 80 no data = %q, want *-1", encoded)
+	}
+	if time.Since(start) < 70*time.Millisecond {
+		t.Error("XREAD BLOCK 80 returned without blocking")
+	}
+
+	// BLOCK that receives data via a concurrent XADD.
+	done := make(chan RESP, 1)
+	go func() {
+		done <- execCmd(t, d, "XREAD", "BLOCK", "5000", "STREAMS", "mystream", "$")
+	}()
+	time.Sleep(50 * time.Millisecond)
+	if _, code := store.AddStreamEntry("mystream", mustParseXADDID(t, "4-0"), [][]byte{[]byte("temperature"), []byte("35")}); code != StreamIDOK {
+		t.Fatalf("XADD code = %v", code)
+	}
+	select {
+	case resp := <-done:
+		encoded, _ = EncodeRESP(resp)
+		if !contains(string(encoded), "4-0") || contains(string(encoded), "1-0") {
+			t.Errorf("XREAD BLOCK $ result = %q, want only 4-0", encoded)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("XREAD BLOCK did not wake after XADD")
+	}
+
+	// WRONGTYPE on a list key.
+	if msg := decodeErr(t, execCmd(t, d, "XREAD", "STREAMS", "alist", "0")); msg != "WRONGTYPE Operation against a key holding the wrong kind of value" {
+		t.Errorf("XREAD on list error = %q", msg)
+	}
+
+	// Argument / ID errors.
+	cases := []struct {
+		args []string
+		want string
+	}{
+		{[]string{"XREAD"}, "ERR syntax error"},
+		{[]string{"XREAD", "mystream", "0"}, "ERR syntax error"},
+		{[]string{"XREAD", "STREAMS"}, "ERR Unbalanced XREAD list of streams: for each stream key an ID must be specified"},
+		{[]string{"XREAD", "STREAMS", "mystream"}, "ERR Unbalanced XREAD list of streams: for each stream key an ID must be specified"},
+		{[]string{"XREAD", "STREAMS", "a", "b", "0"}, "ERR Unbalanced XREAD list of streams: for each stream key an ID must be specified"},
+		{[]string{"XREAD", "STREAMS", "a", "0", "extra"}, "ERR Unbalanced XREAD list of streams: for each stream key an ID must be specified"},
+		{[]string{"XREAD", "COUNT", "x", "STREAMS", "a", "0"}, "ERR value is not an integer or out of range"},
+		{[]string{"XREAD", "COUNT", "-1", "STREAMS", "a", "0"}, "ERR COUNT must be greater than 0"},
+		{[]string{"XREAD", "BLOCK", "x", "STREAMS", "a", "0"}, "ERR value is not an integer or out of range"},
+		{[]string{"XREAD", "BLOCK", "-5", "STREAMS", "a", "0"}, "ERR value is not an integer or out of range"},
+		{[]string{"XREAD", "COUNT"}, "ERR syntax error"},
+		{[]string{"XREAD", "FOO", "1", "STREAMS", "a", "0"}, "ERR syntax error"},
+		{[]string{"XREAD", "STREAMS", "a", "bogus"}, "ERR Invalid stream ID specified as stream command argument"},
+		{[]string{"XREAD", "STREAMS", "a", "-"}, "ERR Invalid stream ID specified as stream command argument"},
+		{[]string{"XREAD", "STREAMS", "a", "+"}, "ERR Invalid stream ID specified as stream command argument"},
+	}
+	for _, c := range cases {
+		if msg := decodeErr(t, execCmd(t, d, c.args...)); msg != c.want {
+			t.Errorf("%v error = %q, want %q", c.args, msg, c.want)
+		}
+	}
+}

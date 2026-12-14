@@ -592,3 +592,115 @@ func (s *Store) RangeStream(key string, start, end StreamID, count int64) ([]Str
 	}
 	return result, false
 }
+
+// streamReadResult is the per-stream outcome of an XREAD: the requested key
+// plus deep copies of its new entries (IDs strictly greater than the start).
+type streamReadResult struct {
+	Key     string
+	Entries []StreamEntry
+}
+
+// ReadStreams implements XREAD. ids[i] is the exclusive start ID for
+// keys[i]; dollar[i] marks a "$" ID, resolved on the first pass (under the
+// lock, before any wait) to that stream's current top entry (zeroStreamID
+// for a missing/empty stream). Pass a nil timeout for a non-blocking read,
+// a zero timeout for BLOCK 0 (wait forever), or a positive timeout to wait
+// at most that long. It collects new entries from every requested stream
+// that has any (in request order), up to count entries per stream; a
+// negative count means no limit. It returns (results, wrongType); results is
+// empty when nothing was found (immediately, or after the timeout for a
+// blocking read). A wrong-type key returns wrongType immediately, mirroring
+// BLPop.
+func (s *Store) ReadStreams(keys []string, ids []StreamID, dollar []bool, count int64, timeout *time.Duration) ([]streamReadResult, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	// Resolve "$" against the top entry as of this call, while holding the
+	// lock and before any wait: entries appended later are then seen as
+	// "new" on recheck, and entries already present are correctly excluded.
+	resolved := make([]StreamID, len(keys))
+	copy(resolved, ids)
+	dollarResolved := false
+
+	deadline := time.Time{}
+	if timeout != nil && *timeout > 0 {
+		deadline = time.Now().Add(*timeout)
+	}
+
+	for {
+		now := time.Now()
+
+		if !dollarResolved {
+			for i, key := range keys {
+				if !dollar[i] || !s.purgeExpiredLocked(key, now) {
+					continue
+				}
+				entry := s.values[key]
+				if entry.Kind != StreamKind {
+					return nil, true
+				}
+				if n := len(entry.Stream); n > 0 {
+					resolved[i] = entry.Stream[n-1].ID
+				} else {
+					resolved[i] = zeroStreamID
+				}
+			}
+			dollarResolved = true
+		}
+
+		var results []streamReadResult
+		for i, key := range keys {
+			if !s.purgeExpiredLocked(key, now) {
+				continue
+			}
+			entry := s.values[key]
+			if entry.Kind != StreamKind {
+				return nil, true
+			}
+			if count == 0 {
+				continue
+			}
+			start := resolved[i]
+			var newEntries []StreamEntry
+			for _, candidate := range entry.Stream {
+				if candidate.ID.Compare(start) <= 0 {
+					continue
+				}
+				fields := make([][]byte, len(candidate.Fields))
+				for j, field := range candidate.Fields {
+					fields[j] = copyBytes(field)
+				}
+				newEntries = append(newEntries, StreamEntry{ID: candidate.ID, Fields: fields})
+				if count > 0 && int64(len(newEntries)) >= count {
+					break
+				}
+			}
+			if len(newEntries) > 0 {
+				results = append(results, streamReadResult{Key: key, Entries: newEntries})
+			}
+		}
+		if len(results) > 0 {
+			return results, false
+		}
+
+		if timeout == nil {
+			return nil, false
+		}
+		if *timeout > 0 && !time.Now().Before(deadline) {
+			return nil, false
+		}
+		if *timeout == 0 {
+			s.cond.Wait()
+			continue
+		}
+
+		remaining := time.Until(deadline)
+		timer := time.AfterFunc(remaining, func() {
+			s.mu.Lock()
+			s.cond.Broadcast()
+			s.mu.Unlock()
+		})
+		s.cond.Wait()
+		timer.Stop()
+	}
+}

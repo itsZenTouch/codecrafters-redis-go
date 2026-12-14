@@ -160,6 +160,29 @@ func parseStreamRangeID(s string, isStart bool) (StreamID, error) {
 	return parseStreamID(s)
 }
 
+// parseStreamXReadID parses one XREAD start ID. IDs are exclusive in XREAD,
+// so an explicit "<milliseconds>-<sequence>" is used as-is, "$" is reported
+// separately (isDollar) for the Store to resolve against the current stream
+// top under its lock, and a bare "<milliseconds>" means "<milliseconds>-0".
+// Anything else (including "-" and "+") is invalid.
+func parseStreamXReadID(s string) (id StreamID, isDollar bool, err error) {
+	if s == "$" {
+		return StreamID{}, true, nil
+	}
+	if !strings.Contains(s, "-") {
+		milliseconds, err := parseStreamIDPart(s)
+		if err != nil {
+			return StreamID{}, false, err
+		}
+		return StreamID{Milliseconds: milliseconds}, false, nil
+	}
+	id, err = parseStreamID(s)
+	if err != nil {
+		return StreamID{}, false, err
+	}
+	return id, false, nil
+}
+
 // resolvePartialID resolves a "<milliseconds>-*" ID against the stream's
 // current top entry (zeroStreamID for an empty stream). The caller must
 // guarantee the result is greater than top; it errors if the sequence would

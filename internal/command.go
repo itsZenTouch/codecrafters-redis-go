@@ -76,6 +76,7 @@ func NewDispatcherWithStore(store *Store) *Dispatcher {
 	// Stream commands
 	d.Register("XADD", func(args [][]byte) RESP { return handleXADD(store, args) })
 	d.Register("XRANGE", func(args [][]byte) RESP { return handleXRange(store, args) })
+	d.Register("XREAD", func(args [][]byte) RESP { return handleXRead(store, args) })
 
 	return d
 }
@@ -608,6 +609,127 @@ func handleXRange(store *Store, args [][]byte) RESP {
 		data = append(data, encoded...)
 	}
 	return RESP{Type: Array, Count: len(entries), Data: data}
+}
+
+func handleXRead(store *Store, args [][]byte) RESP {
+	// XREAD [COUNT count] [BLOCK milliseconds] STREAMS key... id...
+	count := int64(-1) // no COUNT given: unlimited
+	var timeout *time.Duration
+	streamsIdx := -1
+
+	for i := 1; i < len(args); i++ {
+		option := strings.ToUpper(string(args[i]))
+		switch option {
+		case "COUNT", "BLOCK":
+			if i+1 >= len(args) {
+				return ErrorString("ERR syntax error")
+			}
+			parsed, err := strconv.ParseInt(string(args[i+1]), 10, 64)
+			if err != nil {
+				return ErrorString("ERR value is not an integer or out of range")
+			}
+			if option == "COUNT" {
+				if parsed < 0 {
+					return ErrorString("ERR COUNT must be greater than 0")
+				}
+				count = parsed
+			} else {
+				if parsed < 0 {
+					return ErrorString("ERR value is not an integer or out of range")
+				}
+				// Guard time.Duration overflow for absurd values.
+				if parsed > int64((time.Duration(1<<63-1))/time.Millisecond) {
+					return ErrorString("ERR value is not an integer or out of range")
+				}
+				d := time.Duration(parsed) * time.Millisecond
+				timeout = &d
+			}
+			i++
+		case "STREAMS":
+			streamsIdx = i
+		default:
+			return ErrorString("ERR syntax error")
+		}
+		if streamsIdx >= 0 {
+			break
+		}
+	}
+	if streamsIdx < 0 {
+		return ErrorString("ERR syntax error")
+	}
+
+	rest := args[streamsIdx+1:]
+	if len(rest) < 2 || len(rest)%2 != 0 {
+		return ErrorString("ERR Unbalanced XREAD list of streams: for each stream key an ID must be specified")
+	}
+	n := len(rest) / 2
+	keys := make([]string, n)
+	ids := make([]StreamID, n)
+	dollar := make([]bool, n)
+	for i := 0; i < n; i++ {
+		keys[i] = string(rest[i])
+		id, isDollar, err := parseStreamXReadID(string(rest[n+i]))
+		if err != nil {
+			return ErrorString("ERR Invalid stream ID specified as stream command argument")
+		}
+		ids[i] = id
+		dollar[i] = isDollar
+	}
+
+	results, wrongType := store.ReadStreams(keys, ids, dollar, count, timeout)
+	if wrongType {
+		return ErrorString("WRONGTYPE Operation against a key holding the wrong kind of value")
+	}
+	if len(results) == 0 {
+		// Null array: nothing matched (non-blocking, or block timed out).
+		return RESP{Type: Array, Count: -1}
+	}
+
+	// Nested reply: *N[ *2[$key, *M[ *2[$id, *M[$field,$value,...]] ... ]] ].
+	// Children are pre-encoded bottom-up, as in handleXRange.
+	var data []byte
+	for _, result := range results {
+		inner, err := encodeStreamEntriesArray(result.Entries)
+		if err != nil {
+			return ErrorString("ERR could not encode stream response")
+		}
+		keyEncoded, err := EncodeRESP(BulkString([]byte(result.Key)))
+		if err != nil {
+			return ErrorString("ERR could not encode stream response")
+		}
+		innerData := append(append([]byte{}, keyEncoded...), inner...)
+		pair := RESP{Type: Array, Count: 2, Data: innerData}
+		encoded, err := EncodeRESP(pair)
+		if err != nil {
+			return ErrorString("ERR could not encode stream response")
+		}
+		data = append(data, encoded...)
+	}
+	return RESP{Type: Array, Count: len(results), Data: data}
+}
+
+// encodeStreamEntriesArray encodes a slice of stream entries as a RESP array
+// of [id, [field, value, ...]] elements (the entry shape shared by XRANGE
+// and XREAD).
+func encodeStreamEntriesArray(entries []StreamEntry) ([]byte, error) {
+	var data []byte
+	for _, entry := range entries {
+		fieldsEncoded, err := EncodeRESP(bulkArray(entry.Fields))
+		if err != nil {
+			return nil, err
+		}
+		idEncoded, err := EncodeRESP(BulkString([]byte(entry.ID.String())))
+		if err != nil {
+			return nil, err
+		}
+		inner := RESP{Type: Array, Count: 2, Data: append(append([]byte{}, idEncoded...), fieldsEncoded...)}
+		encoded, err := EncodeRESP(inner)
+		if err != nil {
+			return nil, err
+		}
+		data = append(data, encoded...)
+	}
+	return EncodeRESP(RESP{Type: Array, Count: len(entries), Data: data})
 }
 
 func bulkArray(values [][]byte) RESP {
